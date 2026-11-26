@@ -17,7 +17,7 @@
     Prompts before writes; use -WhatIf to inspect the plan without changing resources.
 
     By default, creates a single-tenant application and service principal.
-    Creates an RSA certificate in Cert:\CurrentUser\My and registers its public key
+    Creates an RSA certificate in the current user's personal store and registers its public key
     on the application for app-only authentication. Exports the public CER and a
     JSON connection summary; optionally exports a password-protected private PFX.
     Prints ready-to-copy app-only connection and verification commands on completion.
@@ -27,11 +27,11 @@
     in the connected tenant. Preserves all existing permissions, consent, roles,
     certificates and secrets, adding only missing permissions and role assignments.
     Does not create/export a certificate or create another app or service principal.
-    The selected certificate must have a private key in Cert:\CurrentUser\My, be
+    The selected certificate must have a private key in the current user's personal store, be
     valid, and already be registered on the application.
 
     With ExistingClientId and NewCertificate, updates the existing application the
-    same way, and also creates a new RSA certificate in Cert:\CurrentUser\My, exports
+    same way, and also creates a new RSA certificate in the current user's personal store, exports
     the public CER (and optional PFX) and adds its public key to the application.
     Existing certificates and secrets are preserved; nothing is rotated or removed.
 
@@ -54,13 +54,17 @@
     On failure, the script stops and reports created object IDs for manual inspection.
     It does not delete partially created resources or automatically repeat writes.
 
-    Requires Windows; create/export mode also requires the PKI module.
-    New certificates use an exportable RSA CSP key compatible with Exchange CBA.
+    Supports Windows and macOS with PowerShell 7. Windows create/export mode also
+    requires the PKI module. On macOS, certificates are stored in the user's login
+    keychain via the .NET CurrentUser/My store; PFX export requires PowerShell 7.3
+    or newer to create the file with owner-only permissions.
+    On Windows, new certificates use an exportable RSA CSP key compatible with Exchange CBA.
     Existing certificates are not replaced; an existing CNG key may not support
     Exchange CBA even when Microsoft Graph authentication succeeds.
-    The certificate remains installed for the current Windows user. To connect
-    from another machine or user, export the PFX and import it into that user's
-    Cert:\CurrentUser\My store. A CER alone cannot authenticate.
+    Exchange CBA compatibility on macOS depends on the Exchange Online module.
+    The certificate remains installed for the current user. To connect from another
+    machine or user, export the PFX and import it into that user's personal store.
+    A CER alone cannot authenticate.
     Protect the PFX file and its password as credentials.
 
 .PARAMETER AppName
@@ -72,7 +76,7 @@
     remove existing credentials.
 
 .PARAMETER CertificateThumbprint
-    Existing registered certificate in Cert:\CurrentUser\My, used in update mode.
+    Existing registered certificate in the current user's personal store, used in update mode.
 
 .PARAMETER NewCertificate
     In update mode, creates a new certificate and adds it to the existing application
@@ -115,6 +119,10 @@
 .EXAMPLE
     .\create-entraid-appregistration.ps1 -AppName "Security-Assessment" -AzureScope "/subscriptions/<subscription-id>"
 
+.EXAMPLE
+    $result = ./create-entraid-appregistration.ps1 -AppName "Security-Assessment" -ExportPfx
+    # macOS: the certificate is stored in the current user's login keychain.
+
 .LINK
     https://learn.microsoft.com/powershell/exchange/app-only-auth-powershell-v2
 .LINK
@@ -154,7 +162,11 @@ param(
 
     [Parameter()]
     [ValidateNotNullOrEmpty()]
-    [string]$CertificateOutputPath = "C:\temp\Assessment\Certificates",
+    [string]$CertificateOutputPath = $(if ($PSVersionTable.PSVersion.Major -ge 6 -and $IsMacOS) {
+        Join-Path $HOME 'Assessment/Certificates'
+    } else {
+        "C:\temp\Assessment\Certificates"
+    }),
 
     [Parameter(ParameterSetName = 'Create')]
     [Parameter(ParameterSetName = 'UpdateNewCertificate')]
@@ -174,13 +186,21 @@ $ErrorActionPreference = "Stop"
 $mode = $PSCmdlet.ParameterSetName
 $isUpdate = $mode -ne 'Create'
 $createsCertificate = $mode -ne 'Update'
+$isMac = $PSVersionTable.PSVersion.Major -ge 6 -and $IsMacOS
+$isWindowsPlatform = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+if (-not $isWindowsPlatform -and -not $isMac) {
+    throw 'This script supports Windows and macOS only.'
+}
 if ($isUpdate -and $ExistingClientId -eq [guid]::Empty) {
     throw "ExistingClientId must not be an empty GUID."
 }
 if ($PfxPassword -and -not $ExportPfx) {
     throw "Use -ExportPfx when supplying -PfxPassword."
 }
-if ($createsCertificate) {
+if ($isMac -and $ExportPfx -and $PSVersionTable.PSVersion -lt [version]'7.3') {
+    throw 'PFX export on macOS requires PowerShell 7.3 or newer to create the file with owner-only permissions.'
+}
+if ($createsCertificate -and $isWindowsPlatform) {
     foreach ($commandName in @('New-SelfSignedCertificate', 'Export-Certificate', 'Export-PfxCertificate')) {
         if (-not (Get-Command -Name $commandName -ErrorAction SilentlyContinue)) {
             throw "Required command '$commandName' is unavailable. Run on Windows with the PKI module installed."
@@ -273,6 +293,25 @@ function Get-AssessmentAzureReaderAssignment {
             $_.Scope -eq $Scope -or
             $Scope.StartsWith("$($_.Scope.TrimEnd('/'))/", [System.StringComparison]::OrdinalIgnoreCase)
         }
+}
+
+function Get-AssessmentMacCertificate {
+    param([string]$Thumbprint)
+
+    $store = [System.Security.Cryptography.X509Certificates.X509Store]::new(
+        'My', [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser)
+    try {
+        $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
+        $matches = $store.Certificates.Find(
+            [System.Security.Cryptography.X509Certificates.X509FindType]::FindByThumbprint, $Thumbprint, $false)
+        if ($matches.Count -ne 1) {
+            throw "Expected one certificate with thumbprint '$Thumbprint' in the current user's personal store; found $($matches.Count)."
+        }
+        return $matches[0]
+    }
+    finally {
+        $store.Close()
+    }
 }
 #endregion
 
@@ -434,7 +473,11 @@ if ($isUpdate) {
     }
     else {
         # The supplied certificate must be usable locally and already registered on the app.
-        $certificate = Get-Item -LiteralPath "Cert:\CurrentUser\My\$CertificateThumbprint" -ErrorAction Stop
+        $certificate = if ($isMac) {
+            Get-AssessmentMacCertificate -Thumbprint $CertificateThumbprint
+        } else {
+            Get-Item -LiteralPath "Cert:\CurrentUser\My\$CertificateThumbprint" -ErrorAction Stop
+        }
         $now = Get-Date
         if (-not $certificate.HasPrivateKey -or $certificate.NotBefore -gt $now -or $certificate.NotAfter -le $now) {
             throw 'The existing certificate must have a private key and be currently valid. No writes performed.'
@@ -541,19 +584,65 @@ try {
         if ($ExportPfx -and (-not $PfxPassword -or $PfxPassword.Length -eq 0)) {
             throw 'A non-empty password is required for PFX export.'
         }
-        # RSA CSP key (not CNG) so that Exchange Online certificate-based auth also works.
-        $certificate = New-SelfSignedCertificate -Subject "CN=Entra-Assessment" `
-            -FriendlyName $certificateName -CertStoreLocation "Cert:\CurrentUser\My" `
-            -Type Custom -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
-            -Provider "Microsoft Enhanced RSA and AES Cryptographic Provider" `
-            -KeySpec KeyExchange -KeyUsage DigitalSignature -KeyExportPolicy Exportable `
-            -NotAfter (Get-Date).AddYears($CertificateValidityYears) -Confirm:$false -ErrorAction Stop
-        Write-Host "Certificate installed in Cert:\CurrentUser\My: $($certificate.Thumbprint)"
         $cerPath = Join-Path -Path $outputDirectory -ChildPath "$filePrefix.cer"
-        Export-Certificate -Cert $certificate -FilePath $cerPath -Confirm:$false -ErrorAction Stop | Out-Null
-        if ($ExportPfx) {
-            $pfxPath = Join-Path -Path $outputDirectory -ChildPath "$filePrefix.pfx"
-            Export-PfxCertificate -Cert $certificate -FilePath $pfxPath -Password $PfxPassword -Confirm:$false -ErrorAction Stop | Out-Null
+        if ($isMac) {
+            $rsa = [System.Security.Cryptography.RSA]::Create(2048)
+            try {
+                $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+                    'CN=Entra-Assessment', $rsa, [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+                    [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+                $request.CertificateExtensions.Add(
+                    [System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
+                        [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature, $true))
+                $now = [DateTimeOffset]::UtcNow
+                $certificate = $request.CreateSelfSigned($now, $now.AddYears($CertificateValidityYears))
+                $store = [System.Security.Cryptography.X509Certificates.X509Store]::new(
+                    'My', [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser)
+                try {
+                    $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+                    $store.Add($certificate)
+                }
+                finally {
+                    $store.Close()
+                }
+            }
+            finally {
+                $rsa.Dispose()
+            }
+            Write-Host "Certificate installed in the current user's personal store (macOS keychain): $($certificate.Thumbprint)"
+            [System.IO.File]::WriteAllBytes($cerPath, $certificate.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+            if ($ExportPfx) {
+                $pfxPath = Join-Path -Path $outputDirectory -ChildPath "$filePrefix.pfx"
+                $pfxBytes = $certificate.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $PfxPassword)
+                $fileOptions = [System.IO.FileStreamOptions]::new()
+                $fileOptions.Mode = [System.IO.FileMode]::CreateNew
+                $fileOptions.Access = [System.IO.FileAccess]::Write
+                $fileOptions.UnixCreateMode = [System.IO.UnixFileMode]::UserRead -bor [System.IO.UnixFileMode]::UserWrite
+                $pfxFile = $null
+                try {
+                    $pfxFile = [System.IO.FileStream]::new($pfxPath, $fileOptions)
+                    $pfxFile.Write($pfxBytes, 0, $pfxBytes.Length)
+                }
+                finally {
+                    if ($pfxFile) { $pfxFile.Dispose() }
+                    [Array]::Clear($pfxBytes, 0, $pfxBytes.Length)
+                }
+            }
+        }
+        else {
+            # RSA CSP key (not CNG) so that Exchange Online certificate-based auth also works.
+            $certificate = New-SelfSignedCertificate -Subject "CN=Entra-Assessment" `
+                -FriendlyName $certificateName -CertStoreLocation "Cert:\CurrentUser\My" `
+                -Type Custom -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
+                -Provider "Microsoft Enhanced RSA and AES Cryptographic Provider" `
+                -KeySpec KeyExchange -KeyUsage DigitalSignature -KeyExportPolicy Exportable `
+                -NotAfter (Get-Date).AddYears($CertificateValidityYears) -Confirm:$false -ErrorAction Stop
+            Write-Host "Certificate installed in Cert:\CurrentUser\My: $($certificate.Thumbprint)"
+            Export-Certificate -Cert $certificate -FilePath $cerPath -Confirm:$false -ErrorAction Stop | Out-Null
+            if ($ExportPfx) {
+                $pfxPath = Join-Path -Path $outputDirectory -ChildPath "$filePrefix.pfx"
+                Export-PfxCertificate -Cert $certificate -FilePath $pfxPath -Password $PfxPassword -Confirm:$false -ErrorAction Stop | Out-Null
+            }
         }
         $keyCredential = @{
             Type = "AsymmetricX509Cert"
@@ -682,7 +771,7 @@ try {
         Mode = $mode
         CertificateThumbprint = $certificate.Thumbprint
         CertificateExpiresOn = $certificate.NotAfter
-        CertificateStoreLocation = "Cert:\CurrentUser\My"
+        CertificateStoreLocation = if ($isMac) { 'CurrentUser/My (macOS keychain)' } else { 'Cert:\CurrentUser\My' }
         CertificateCerPath = $cerPath
         CertificatePfxPath = $pfxPath
         SummaryPath = $summaryPath
@@ -698,15 +787,18 @@ try {
     Write-Host "Client ID              : $($app.AppId)"
     Write-Host "Certificate thumbprint : $($certificate.Thumbprint)"
     Write-Host ""
-    Write-Host "Run these commands using the Windows user where the certificate is installed:"
+    Write-Host "Run these commands using the user where the certificate is installed:"
     Write-Host "Disconnect-MgGraph"
     Write-Host $connectionCommand
     Write-Host "Get-MgContext | Select-Object TenantId, ClientId, AuthType"
     Write-Host ""
     Write-Host "Expected AuthType: AppOnly. No delegated scopes or client secret are needed."
-    if ($pfxPath) {
+    if ($pfxPath -and $isWindowsPlatform) {
         Write-Host "For another machine or Windows user, first import the PFX into Cert:\CurrentUser\My:"
         Write-Host "Import-PfxCertificate -FilePath '$($pfxPath.Replace("'", "''"))' -CertStoreLocation 'Cert:\CurrentUser\My' -Password (Read-Host 'PFX password' -AsSecureString)"
+    }
+    elseif ($pfxPath) {
+        Write-Host "To use the certificate under another user, securely import the PFX into that user's personal certificate store."
     }
     Write-Host "================================================================"
     Write-Host ""
@@ -723,7 +815,8 @@ catch {
         Write-Warning "Inspect service principal '$($sp.Id)'; some API permissions and directory/Azure roles may already be granted."
     }
     if ($certificate) {
-        Write-Warning "Certificate remains in Cert:\CurrentUser\My: '$($certificate.Thumbprint)'."
+        $storeDescription = if ($isMac) { 'the current user''s personal store (macOS keychain)' } else { 'Cert:\CurrentUser\My' }
+        Write-Warning "The certificate may remain in $storeDescription`: '$($certificate.Thumbprint)'."
     }
     Write-Warning "Inspect certificate output directory '$CertificateOutputPath' for any CER, PFX or summary files created before the failure."
     throw
