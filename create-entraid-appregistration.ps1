@@ -3,16 +3,15 @@
     Creates or updates an Entra ID application for app-only Zero Trust Assessment and Maester.
 
 .DESCRIPTION
-    Validates 47 Microsoft Graph application     permissions, including Maester
+    Validates 50 Microsoft Graph application permissions, including Maester
     default read-only requirements (not optional preview, privileged or mail scopes),
     and four workload grants:
     Exchange Online and Exchange Online Protection: Exchange.ManageAsApp;
-    SharePoint: Sites.FullControl.All; Rights Management: Application.Read.All.
+    SharePoint: Sites.Read.All; Rights Management: Application.Read.All.
     Resolves enabled application roles from each API's tenant service principal.
     Grants admin consent and assigns Global Reader and Security Reader to the
     assessment service principal at tenant scope. No client secret is created.
-    SharePoint full control is NOT read-only: it permits changes and deletion
-    throughout SharePoint. Exchange.ManageAsApp is constrained by effective roles.
+    Exchange.ManageAsApp is constrained by effective roles.
     Does not grant Content.SuperUser, enable AIP, or assign roles to users.
     Prompts before writes; use -WhatIf to inspect the plan without changing resources.
 
@@ -318,6 +317,9 @@ function Get-AssessmentMacCertificate {
 #region Required permissions and roles
 $permissionNames = @(
     "AccessReview.Read.All"
+    "AgentIdentity.Read.All"
+    "AgentIdentityBlueprint.Read.All"
+    "AgentIdentityBlueprintPrincipal.Read.All"
     "Application.Read.All"
     "AttackSimulation.Read.All"
     "CopilotPackages.Read.All"
@@ -370,7 +372,7 @@ $apis = @(
     @{ Name = 'Microsoft Graph'; AppId = '00000003-0000-0000-c000-000000000000'; Permissions = $permissionNames }
     @{ Name = 'Exchange Online'; AppId = '00000002-0000-0ff1-ce00-000000000000'; Permissions = @('Exchange.ManageAsApp') }
     @{ Name = 'Exchange Online Protection'; AppId = '00000007-0000-0ff1-ce00-000000000000'; Permissions = @('Exchange.ManageAsApp') }
-    @{ Name = 'SharePoint'; AppId = '00000003-0000-0ff1-ce00-000000000000'; Permissions = @('Sites.FullControl.All') }
+    @{ Name = 'SharePoint'; AppId = '00000003-0000-0ff1-ce00-000000000000'; Permissions = @('Sites.Read.All') }
     @{ Name = 'Rights Management'; AppId = '00000012-0000-0000-c000-000000000000'; Permissions = @('Application.Read.All') }
 )
 
@@ -544,7 +546,6 @@ Write-Host "Target application: $target"
 foreach ($api in $apis) {
     Write-Host "$($api.Name): $($api.Permissions -join ', ')"
 }
-Write-Warning 'SharePoint Sites.FullControl.All grants tenant-wide write/delete access, not just read access.'
 Write-Host 'Directory roles: Global Reader and Security Reader (tenant scope).'
 if ($azureScopes.Count -eq 0) {
     Write-Host 'Azure RBAC: unchanged (no AzureScope supplied).'
